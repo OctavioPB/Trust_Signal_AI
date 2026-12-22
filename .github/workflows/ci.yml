@@ -17,7 +17,7 @@ jobs:
   # ── Python: unit tests + coverage ────────────────────────────────────────────
   python-tests:
     name: Python tests & coverage
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # pinned: Playwright has no Chromium build for 26.04 yet
     timeout-minutes: 30
     env:
       # Unit tests inject model stubs; never download models in CI.
@@ -68,7 +68,7 @@ jobs:
   # evals/baseline.json. Models and pinned datasets are cached between runs.
   detection-eval:
     name: Detection evaluation gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # pinned: Playwright has no Chromium build for 26.04 yet
     timeout-minutes: 40
     env:
       PYTHONIOENCODING: utf-8
@@ -141,7 +141,7 @@ jobs:
   # ── PII audit (CLAUDE.md Hard Rule #6) ───────────────────────────────────────
   pii-audit:
     name: PII audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # pinned: Playwright has no Chromium build for 26.04 yet
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -154,7 +154,7 @@ jobs:
   # ── Frontend: typecheck/build + unit tests + coverage ────────────────────────
   frontend:
     name: Frontend build, tests & coverage
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # pinned: Playwright has no Chromium build for 26.04 yet
     timeout-minutes: 15
     defaults:
       run:
@@ -216,7 +216,7 @@ jobs:
   # ── Python lint ──────────────────────────────────────────────────────────────
   ruff:
     name: Ruff
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # pinned: Playwright has no Chromium build for 26.04 yet
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4

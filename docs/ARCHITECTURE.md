@@ -1,0 +1,292 @@
+# Architecture
+
+> Technical reference for [TrustSignal AI](../README.md).
+
+## Business Case
+
+| KPI | Target |
+|-----|--------|
+| Time-to-fraud-detection | Within the first 10 minutes of the interview |
+| False positive rate | < 2 % (never penalise nervous-but-legitimate candidates) |
+| TrustScore delivery | ≤ 60 s after `POST /session/{id}/end` |
+
+## Architecture
+
+```
+WebRTC / WebSocket audio
+          │
+          ▼
+  Kafka: interview-audio-stream  (24 h retention, 3 partitions)
+          │
+          ▼  (Python consumer — ThreadPoolExecutor STT)
+  OpenAI Whisper STT
+          │
+          ├──► MinIO raw-audio/  (90-day lifecycle policy)
+          │
+          ▼
+  Kafka: interview-text-stream  (7 d retention, 3 partitions)
+          │
+          ▼
+  Delta Lake  ←── DeltaWriter (ACID upserts)
+          │
+          └──► ML Signal Pipeline
+                  ├── latency.py       Response Latency    (weight 0.30)
+                  ├── audio_bg.py      Background Audio    (weight 0.15)
+                  ├── perplexity.py    LM Perplexity       (weight 0.20)
+                  ├── burstiness.py    Burstiness          (weight 0.20)
+                  └── similarity.py   Semantic Similarity  (weight 0.15)
+                            │
+                            ▼
+                    trust_score.py → TrustScore 0–100
+                            │
+                            ▼
+                    FastAPI (port 8000)
+                            │
+                    ┌───────┴────────┐
+                    ▼               ▼
+            React Dashboard    Streamlit (legacy)
+            (Vite, port 5173)  (port 8501)
+```
+
+**Nightly Batch (Airflow DAG):**
+Delta Lake → extract suspicious → embed → retrain classifiers → update answer bank → Slack notify
+
+## Pre-Screening Architecture
+
+Candidates are evaluated *before* the interview via resume and repository analysis.
+
+```
+Recruiter uploads resume / links GitHub repo
+          │
+          ├──► Kafka: candidate-resume-stream   (resume text + candidate_uuid)
+          │              │
+          │              ▼  (Airflow DAG: resume_scoring_dag)
+          │         Resume AI Detector
+          │           ├── LM Perplexity       (weight 0.40)
+          │           ├── Burstiness          (weight 0.25)
+          │           ├── Vocab Richness      (weight 0.20)
+          │           └── Section Uniformity  (weight 0.15)
+          │                     │
+          │                     ▼  suspicion score 0–1
+          │
+          └──► Kafka: candidate-repo-stream    (repo contents + candidate_uuid)
+                         │
+                         ▼  (Airflow DAG: repo_scoring_dag)
+                    Repo AI Detector
+                      ├── Code-LM Perplexity  (weight 0.35)
+                      ├── Commit Consistency  (weight 0.25)
+                      ├── Comment Ratio       (weight 0.20)
+                      └── Naming Entropy      (weight 0.20)
+                                │
+                                ▼  suspicion score 0–1
+          │
+          ▼  (both scores written to Delta Lake: candidate_prescreening)
+    Pre-Screening Aggregator
+      weighted_score = 0.60 × resume_score + 0.40 × repo_score
+      flagged        = weighted_score ≥ PRESCREENING_THRESHOLD (default 0.50)
+          │
+          ├──► FastAPI  GET /candidates/{id}/report
+          │
+          └──► ATS Webhook (Greenhouse / Lever)
+                  payload: { candidate_uuid, prescreening_score, flags }
+                  retry:   3 retries × exponential back-off (10 s / 30 s / 90 s)
+                  DLQ:     Delta Lake webhook_dlq on permanent failure
+```
+
+**No PII in any Kafka payload or webhook.** Only `candidate_uuid` travels through the pipeline; names and emails remain in the recruiter database only.
+
+## Signal Modules
+
+| Module | What it measures | High suspicion indicator |
+|--------|-----------------|--------------------------|
+| **Response Latency** | CV of inter-turn latency | CV < 0.15 (constant ≈ LLM + TTS delay) |
+| **Background Audio** | MFCC-based keyboard detection | Keyboard detected during silence windows |
+| **Perplexity** | LM perplexity of transcript | ppl < 30 (too predictable — AI-generated) |
+| **Burstiness** | Sentence-length CV | CV < 0.20 (homogeneous — AI-generated) |
+| **Semantic Similarity** | Max cosine vs. LLM answer bank | similarity > 0.65 |
+
+TrustScore formula:
+
+```
+suspicion_index = Σ (signal_score_i × weight_i)   ∈ [0, 1]
+TrustScore      = (1 − suspicion_index) × 100      ∈ [0, 100]
+flagged         = suspicion_index ≥ 0.65
+```
+
+## Nightly Retraining DAG
+
+`airflow/dags/retraining_dag.py` — scheduled daily at **02:00 UTC**.
+
+**Labels come only from human review.** The DAG never trains on the system's own flags: that would be a feedback loop in which a false positive is learned as a positive and makes similar honest answers look more suspicious the next night. A reviewer confirms or clears each flag (`POST /session/{id}/review`, or the buttons on the flag panel); verdicts go to an append-only review log (`session_reviews/`, one Parquet file per review, reviewer stored only as a pseudonymous hash). Confirmed sessions are positives; cleared sessions are negatives, the audio and answers the model got wrong.
+
+### Task Dependency Graph
+
+```
+  ┌─────────────────────┐
+  │  extract_suspicious  │  Query Delta Lake for suspicious_flag=true
+  │  (DuckDB scan)       │  segments from the past 24 h
+  └──────────┬──────────┘
+             │
+             ▼
+  ┌──────────────────────┐
+  │  compute_embeddings  │  Batch-embed CANDIDATE texts with
+  │  (sentence-xformers) │  all-MiniLM-L6-v2; update vector store
+  └──────────┬───────────┘
+             │
+             ▼
+  ┌───────────────────────────┐        ┌──────────────────────┐
+  │  retrain_bg_classifier    │──────► │  update_answer_bank  │
+  │  (RandomForest + MFCC)    │        │  (append JSONL pairs) │
+  │  → YYYYMMDD_bg_clf.pkl   │        └──────────┬───────────┘
+  └──────────────┬────────────┘                   │
+                 │                                ▼
+                 │                     ┌────────────────────────┐
+                 │                     │  generate_llm_answers  │
+                 │                     │  (Ollama: Gemma→Qwen)  │
+                 │                     └──────────┬─────────────┘
+                 └──────────────┬─────────────────┘
+                                ▼
+                       ┌──────────────┐
+                       │    notify    │  Slack Block Kit summary:
+                       │  (requests)  │  segments, embeddings, classifier,
+                       └──────────────┘  answer bank pairs
+```
+
+### Task Details
+
+| Task | Description |
+|------|-------------|
+| `extract_suspicious` | DuckDB join of `transcript_segments` with the latest review per session; keeps sessions reviewed in the 24 h window, each tagged `confirmed` or `cleared`. Unreviewed flags are ignored |
+| `compute_embeddings` | Embeds CANDIDATE texts from confirmed sessions only; appends to `VECTOR_STORE_PATH/{embeddings.npy, metadata.json}` |
+| `retrain_bg_classifier` | Downloads reviewed-session audio from MinIO; labels it by verdict (confirmed = 1, cleared = 0); retrains `BackgroundAudioClassifier` if ≥ 10 samples and both classes are present; uploads `YYYYMMDD_bg_classifier.pkl` to `model-artifacts/` |
+| `update_answer_bank` | Extracts RECRUITER→CANDIDATE Q&A pairs from confirmed sessions only; deduplicates; appends to `data/llm_answer_bank.jsonl` |
+| `generate_llm_answers` | Answers up to `LLM_ANSWER_GEN_MAX` bank questions with the local LLM router (Gemma, falling back to Qwen); appends entries tagged with `source_model`. If Ollama is unreachable it logs and appends nothing; the DAG does not fail |
+| `notify` | Sends Slack Block Kit payload to `SLACK_WEBHOOK_URL`; falls back to structured log if env var not set |
+
+All tasks inherit `retries=2`, `retry_delay=timedelta(minutes=5)` from `DEFAULT_ARGS`.
+
+## Tech Stack
+
+| Layer | Technology |
+|-------|-----------|
+| Message broker | Apache Kafka (3 partitions, consumer-group horizontal scaling) |
+| Object storage | MinIO (local) / AWS S3 (prod) |
+| Table format | Delta Lake (PySpark + delta-spark) |
+| Orchestration | Apache Airflow (`@daily` DAG) |
+| STT | OpenAI Whisper (local, ThreadPoolExecutor) / Cloud Whisper fallback |
+| Embeddings | Sentence-Transformers `all-MiniLM-L6-v2` |
+| Audio classification | LibROSA (MFCC) + scikit-learn RandomForest |
+| NLP scoring | HuggingFace `distilgpt2` (perplexity) |
+| Local LLM routing | Ollama: Gemma (`gemma4:26b-a4b-it-qat`) with Qwen (`qwen3:4b-instruct-2507-q4_K_M`) fallback; generates LLM answer-bank entries nightly |
+| API | FastAPI + JWT HS256 + Pydantic + CORSMiddleware |
+| React dashboard | React 19 + TypeScript 6 + Vite 8 + Zustand 5 |
+| Legacy dashboard | Streamlit + Plotly (retained for reference) |
+| Ad-hoc queries | DuckDB `parquet_scan()` over Delta tables |
+| Observability | structlog (JSON) — no PII in logs; optional Sentry integration |
+| Metrics | Prometheus (`prometheus-fastapi-instrumentator`) — custom gauges + histograms |
+| Rate limiting | slowapi — 100 req/min per API key; 429 + Retry-After on breach |
+| ATS delivery | httpx + retry/backoff + Delta Lake DLQ (Greenhouse, Lever) |
+
+## Repository Structure
+
+```
+trustsignal/
+├── api/
+│   ├── main.py                  FastAPI app wiring (CORS, rate limiter, Prometheus, routers)
+│   ├── auth.py                  Shared JWT bearer authentication (_ALGORITHM, _bearer, _auth)
+│   ├── candidates.py            Candidate CRUD + resume upload + repo link + trigger endpoints
+│   ├── rate_limiter.py          slowapi limiter — 100 req/min per API key, token-prefix keying
+│   ├── webhooks.py              ATS webhook delivery: retry/backoff/DLQ (Greenhouse, Lever)
+│   └── metrics.py               Prometheus gauges + histograms; instruments FastAPI on /metrics
+├── airflow/
+│   ├── dags/
+│   │   ├── retraining_dag.py    Nightly retraining DAG — 02:00 UTC (5 tasks)
+│   │   ├── resume_scoring_dag.py  Nightly resume AI-detection scoring — 03:00 UTC
+│   │   └── repo_scoring_dag.py  Nightly repository AI-detection scoring — 04:00 UTC
+│   └── sensors/
+│       └── kafka_lag_sensor.py  Waits for Kafka consumer group lag = 0
+├── frontend/                    React 19 + TypeScript 5.4 + Vite 5 dashboard
+│   ├── src/
+│   │   ├── App.tsx              Nav + switch/case page routing (no router library)
+│   │   ├── types.ts             TypeScript interfaces matching FastAPI Pydantic models
+│   │   ├── services/api.ts      Typed fetch wrapper (ApiError class)
+│   │   ├── pages/
+│   │   │   ├── CandidatesPage.tsx  Pre-screening UI: gauges, signal bars, upload, ATS alerts
+│   │   │   ├── SettingsPage.tsx    ATS webhook URL config per integration
+│   │   │   └── InfoPage.tsx        System info: Kafka topics, ML models, workflow steps
+│   │   ├── stores/
+│   │   │   ├── candidatesStore.ts  Zustand: candidate list, upload, repo link, pre-screen
+│   │   │   ├── demoStore.ts        Zustand: synthetic flagged-session demo payload
+│   │   │   └── themeStore.ts       Zustand: light/dark toggle + localStorage persist
+│   │   └── styles/tokens.css    CSS custom properties from BRAND.md
+│   ├── index.html               Google Fonts (Fraunces + Plus Jakarta Sans)
+│   └── vite.config.ts           /api proxy → http://localhost:8000
+├── dashboard/
+│   ├── legacy/app.py            Streamlit recruiter dashboard (legacy — Sprint 8)
+│   ├── api_client.py            HTTP client for FastAPI
+│   └── pdf_export.py            PDF report generation (fpdf2)
+├── ingestion/
+│   ├── producer.py              WebRTC/WS → Kafka (interview-audio-stream)
+│   ├── consumer.py              Kafka → STT (ThreadPoolExecutor) → interview-text-stream
+│   ├── resume_parser.py         PDF/DOCX/TXT → structured ParsedResume (sections + full_text)
+│   └── repo_producer.py         GitHub repo crawler → candidate-repo-stream events
+├── ml/
+│   ├── features/
+│   │   ├── latency.py           Response latency CV scorer (interview)
+│   │   ├── audio_bg.py          MFCC + RandomForest keyboard detector (interview)
+│   │   ├── perplexity.py        distilgpt2 perplexity scorer (interview)
+│   │   ├── burstiness.py        Sentence-length CV scorer (interview)
+│   │   ├── resume_perplexity.py LM perplexity on resume text (pre-screening)
+│   │   ├── resume_burstiness.py Sentence-length CV on resume text (pre-screening)
+│   │   ├── vocab_richness.py    MTLD vocabulary richness scorer (pre-screening)
+│   │   ├── section_uniformity.py  Section-length variance scorer (pre-screening)
+│   │   ├── code_perplexity.py   Code-LM perplexity via CodeBERT/StarCoder (pre-screening)
+│   │   ├── code_style.py        Style consistency scorer across files (pre-screening)
+│   │   └── commit_pattern.py    Commit authorship variance analyser (pre-screening)
+│   ├── embeddings/
+│   │   └── similarity.py        Cosine similarity vs. LLM answer bank
+│   ├── trust_score.py           Weighted aggregation → TrustScore (interview)
+│   ├── resume_score.py          Weighted aggregation → resume suspicion score
+│   ├── repo_score.py            Weighted aggregation → repo suspicion score
+│   ├── prescreening_score.py    Combined resume + repo → pre-screening verdict
+│   └── cross_correlation.py     Resume/repo coherence cross-signal scorer
+├── storage/
+│   ├── delta_writer.py          PySpark + delta-spark ACID upserts
+│   ├── object_store.py          MinIO audio + artifact persistence + GDPR deletion
+│   └── lifecycle.py             MinIO 90-day lifecycle policy
+├── transcription/
+│   └── whisper_service.py       Whisper STT wrapper
+├── data/
+│   └── llm_answer_bank.jsonl    59+ canonical AI interview answer Q&A pairs
+├── docs/
+│   └── DPA_TEMPLATE.md          GDPR Data Processing Agreement template
+├── research/
+│   ├── notebooks/
+│   │   ├── audio_bg_eda.ipynb      MFCC feature EDA + classifier training
+│   │   ├── nlp_signals_eda.ipynb   Perplexity + burstiness + similarity EDA
+│   │   └── bias_audit.ipynb        FP-rate audit across demographic + style subgroups
+│   └── model_cards/
+│       ├── resume_detector.md      Model card: type, features, FP rates, bias audit, limits
+│       └── repo_detector.md        Model card: type, features, FP rates, bias audit, limits
+├── scripts/
+│   ├── smoke_test.sh            Service health checks
+│   ├── pii_audit.py             Scans source + logs for PII variable names
+│   └── query_delta.py           DuckDB CLI for Delta Lake ad-hoc queries
+├── tests/
+│   ├── unit/                    Isolated tests; no I/O; models mocked
+│   └── integration/             Full-stack tests (load, lifecycle, GDPR, webhooks)
+├── config.py                    Centralised env-var loading (python-dotenv)
+├── logging_setup.py             structlog JSON config + bind_log_context / clear_log_context
+├── docker-compose.yml           Kafka, MinIO, Airflow, Spark local stack
+└── planning/
+```
+
+## Key Design Decisions
+
+1. **Append-only Kafka topics** — Interview data is never modified in the stream; corrections go to Delta Lake only.
+2. **90-day MinIO lifecycle** — Audio is deleted automatically after 90 days (GDPR Article 17). Implemented in `storage/lifecycle.py`.
+3. **UUID-only logging** — No PII (`candidate_name`, `email`) ever appears in logs or Kafka payloads. All identifiers are UUIDs.
+4. **False positive guard** — Any flagged candidate receives a mandatory human-readable explanation (`flag_reason`). Silent suppression is prohibited.
+5. **Lazy infrastructure imports** — `minio` and `fpdf2` are imported at call-site, not module level; the API and dashboard start without those packages installed.
+6. **DAG-gated model updates** — Hard rule: classifier retraining only runs via `trustsignal_nightly_retraining`; no ad-hoc triggers in production.
+7. **React over Streamlit** — The primary dashboard is a React 19 + TypeScript 5.4 SPA (Sprint 11–13); Streamlit is retained under `dashboard/legacy/` for reference only and receives no new feature work.
