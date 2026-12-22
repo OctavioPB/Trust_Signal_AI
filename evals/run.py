@@ -46,6 +46,7 @@ from evals.metrics import (
 
 ROOT = Path(__file__).parent
 EVAL_SET = ROOT / "data" / "eval_set.jsonl"
+ANSWER_BANK = ROOT / "data" / "answer_bank.jsonl"
 RESULTS = ROOT / "results" / "latest.json"
 BASELINE = ROOT / "baseline.json"
 
@@ -104,7 +105,10 @@ def score_signals(
         from ml.features.perplexity import PerplexityScorer
         from ml.features.vocab_richness import score_vocab_richness
 
-        ppl, sim, bino = PerplexityScorer(), SemanticSimilarityScorer(), BinocularsScorer()
+        # Frozen copy of the answer bank: the production bank grows nightly, and the
+        # gate must not drift with it (and the production file is gitignored).
+        sim = SemanticSimilarityScorer(answer_bank_path=ANSWER_BANK)
+        ppl, bino = PerplexityScorer(), BinocularsScorer()
         return {
             "perplexity": lambda i, t: ppl.score(i, t).suspicion_score,
             "binoculars": lambda i, t: bino.score(i, t).suspicion_score,
